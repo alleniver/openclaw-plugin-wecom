@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { THINKING_MESSAGE } from "../wecom/constants.js";
+import { getBackgroundAckText } from "../wecom/background-mode.js";
 import { wsMonitorTesting } from "../wecom/ws-monitor.js";
 
 const { buildWsStreamContent, resolveWsKeepaliveContent } = wsMonitorTesting;
@@ -8,15 +8,14 @@ const { buildWsStreamContent, resolveWsKeepaliveContent } = wsMonitorTesting;
 describe("ws keepalive content", () => {
   it("prefers the current non-empty stream content", () => {
     const content = resolveWsKeepaliveContent({
-      reasoningText: "先分析问题",
+      progressText: "⏳ 我继续查一下，你稍等我看下",
       visibleText: "",
-      lastStreamText: THINKING_MESSAGE,
+      lastStreamText: "",
     });
 
     assert.equal(content, buildWsStreamContent({
-      reasoningText: "先分析问题",
+      progressText: "⏳ 我继续查一下，你稍等我看下",
       visibleText: "",
-      finish: false,
     }));
   });
 
@@ -32,11 +31,11 @@ describe("ws keepalive content", () => {
 
   it("falls back to the thinking placeholder before the model emits any token", () => {
     const content = resolveWsKeepaliveContent({
-      reasoningText: "",
+      progressText: "",
       visibleText: "",
       lastStreamText: "",
     });
 
-    assert.equal(content, THINKING_MESSAGE);
+    assert.equal(content, getBackgroundAckText());
   });
 });

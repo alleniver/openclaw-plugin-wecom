@@ -9,7 +9,7 @@ import { createPersistentReqIdStore } from "./reqid-store.js";
 import { agentSendMedia, agentSendText, agentUploadMedia } from "./agent-api.js";
 import { applyOutboundSenderProtocol, resolveOutboundSenderLabel } from "./outbound-sender-protocol.js";
 import { logger } from "../logger.js";
-import { normalizeThinkingTags } from "../think-parser.js";
+import { normalizeThinkingTags, parseThinkingContent } from "../think-parser.js";
 import { MessageDeduplicator } from "../utils.js";
 import {
   extractGroupMessageContent,
@@ -50,7 +50,20 @@ import {
   recordOutboundActivity,
   recordPassiveReply,
 } from "./runtime-telemetry.js";
-import { dispatchLocks, getRuntime, setOpenclawConfig, streamContext } from "./state.js";
+import {
+  activeDispatchControllers,
+  backgroundDispatchStates,
+  dispatchLocks,
+  getWecomTestOverrides,
+  getRuntime,
+  setOpenclawConfig,
+  streamContext,
+} from "./state.js";
+import {
+  getBackgroundAckText,
+  getBackgroundFinalPrefix,
+  shouldUseBackgroundMode,
+} from "./background-mode.js";
 import {
   cleanupWsAccount,
   deleteMessageState,
@@ -65,11 +78,19 @@ import {
 import { ensureDynamicAgentListed } from "./workspace-template.js";
 import { listAccountIds, resolveAccount } from "./accounts.js";
 import { loadWelcomeMessagesFromFile } from "./welcome-messages-file.js";
+import {
+  consumeProgressStatuses,
+  createForcedTimeoutEvent,
+  createProgressTimeline,
+  extractProgressStatuses,
+  NO_VISIBLE_RESULT_FALLBACK_TEXT,
+  nextProgressMessage,
+  setProgressTerminalState,
+} from "./progress-status.js";
 
 const DEFAULT_AGENT_ID = "main";
 const DEFAULT_STATE_DIRNAME = ".openclaw";
 const LEGACY_STATE_DIRNAMES = [".clawdbot", ".moldbot", ".moltbot"];
-const WAITING_MODEL_TICK_MS = 1_000;
 const REASONING_STREAM_THROTTLE_MS = 800;
 const VISIBLE_STREAM_THROTTLE_MS = 800;
 // Reserve headroom below the SDK's per-reqId queue limit (100) so the final
@@ -131,34 +152,11 @@ function normalizeReasoningStreamText(text) {
   return lines.join("\n").trim();
 }
 
-function buildWaitingModelContent(seconds) {
-  const normalizedSeconds = Math.max(1, Number.parseInt(String(seconds ?? 1), 10) || 1);
-  const lines = [];
-  for (let current = 1; current <= normalizedSeconds; current += 1) {
-    lines.push(`等待模型响应 ${current}s`);
-  }
-  return `<think>${lines.join("\n")}`;
-}
-
-function buildWaitingModelReasoningText(seconds) {
-  const normalizedSeconds = Math.max(1, Number.parseInt(String(seconds ?? 1), 10) || 1);
-  return `等待模型响应 ${normalizedSeconds}s`;
-}
-
-function buildWsStreamContent({ reasoningText = "", visibleText = "", finish = false }) {
-  const normalizedReasoning = String(reasoningText ?? "").trim();
+function buildWsStreamContent({ progressText = "", visibleText = "" }) {
+  const normalizedProgress = String(progressText ?? "").trim();
   const normalizedVisible = String(visibleText ?? "").trim();
 
-  if (!normalizedReasoning) {
-    return normalizedVisible;
-  }
-
-  const shouldCloseThink = finish || Boolean(normalizedVisible);
-  const thinkBlock = shouldCloseThink
-    ? `<think>${normalizedReasoning}</think>`
-    : `<think>${normalizedReasoning}`;
-
-  return normalizedVisible ? `${thinkBlock}\n${normalizedVisible}` : thinkBlock;
+  return normalizedVisible || normalizedProgress;
 }
 
 function normalizeWecomCreateTimeMs(value) {
@@ -186,13 +184,12 @@ function getWecomSourceTiming(createTime, now = Date.now()) {
   };
 }
 
-function resolveWsKeepaliveContent({ reasoningText = "", visibleText = "", lastStreamText = "" }) {
+function resolveWsKeepaliveContent({ progressText = "", visibleText = "", lastStreamText = "" }) {
   const currentContent = buildWsStreamContent({
-    reasoningText,
+    progressText,
     visibleText,
-    finish: false,
   });
-  return currentContent || String(lastStreamText ?? "").trim() || THINKING_MESSAGE;
+  return currentContent || String(lastStreamText ?? "").trim() || getBackgroundAckText();
 }
 
 function normalizeSessionStoreKey(sessionKey) {
@@ -617,6 +614,74 @@ function stripThinkTags(text) {
   return String(text ?? "").replace(/<think>[\s\S]*?<\/think>/g, "").trim();
 }
 
+function resolveBackgroundBusinessLabel(statuses = []) {
+  const normalizedStatuses = Array.isArray(statuses)
+    ? statuses.map((status) => String(status ?? "").trim()).filter(Boolean).reverse()
+    : [];
+
+  for (const status of normalizedStatuses) {
+    if (status.includes("订单")) return "订单";
+    if (status.includes("收款")) return "收款";
+    if (status.includes("库存")) return "库存";
+    if (status.includes("报价")) return "报价";
+    if (status.includes("流转") || status.includes("责任")) return "流转";
+    if (status.includes("统计") || status.includes("分析")) return "分析结果";
+  }
+
+  return "";
+}
+
+function resolveWsFinalText(state) {
+  const visibleText = stripThinkTags(state.accumulatedText);
+
+  if (visibleText) {
+    let finalVisibleText = state.accumulatedText;
+    if (state.hasMediaFailed && state.mediaErrorSummary) {
+      finalVisibleText += `\n\n${state.mediaErrorSummary}`;
+    }
+    return buildWsStreamContent({ visibleText: finalVisibleText });
+  }
+
+  if (state.reasoningText) {
+    return NO_VISIBLE_RESULT_FALLBACK_TEXT;
+  }
+
+  if (state.hasMedia) {
+    return state.hasImageMedia && !state.hasFileMedia
+      ? "图片已生成，请查收。"
+      : "文件已发送，请查收。";
+  }
+
+  if (state.hasMediaFailed && state.mediaErrorSummary) {
+    return state.mediaErrorSummary;
+  }
+
+  return NO_VISIBLE_RESULT_FALLBACK_TEXT;
+}
+
+function buildBackgroundFinalContent(state) {
+  const finalText = resolveWsFinalText(state);
+  const prefix = getBackgroundFinalPrefix({
+    businessLabel: resolveBackgroundBusinessLabel(state.progressStatuses),
+  });
+  return finalText ? `${prefix}\n\n${finalText}` : prefix;
+}
+
+function buildBackgroundFailureContent({ state, error }) {
+  const businessLabel = resolveBackgroundBusinessLabel(state.progressStatuses);
+  const subject = businessLabel ? `你刚才查的${businessLabel}` : "你刚才那条查询";
+  const reason = String(error?.message ?? "").trim() || "内部处理异常";
+  return `⚠️ ${subject}处理时出了点问题：${reason}\n\n你可以稍后再试一次；如果连续失败，请联系管理员排查。`;
+}
+
+function resolveDispatchLockKey(accountId, body = {}) {
+  const peerId = body?.chattype === "group" ? body?.chatid : body?.from?.userid;
+  if (!accountId || !peerId) {
+    return null;
+  }
+  return `${accountId}:${peerId}`;
+}
+
 async function sendMediaBatch({ wsClient, frame, state, account, runtime, config, agentId }) {
   const body = frame?.body ?? {};
   const chatId = body.chatid || body.from?.userid;
@@ -670,52 +735,11 @@ async function sendMediaBatch({ wsClient, frame, state, account, runtime, config
 }
 
 async function finishThinkingStream({ wsClient, frame, state, accountId }) {
-  const visibleText = stripThinkTags(state.accumulatedText);
-  let finishText;
-
-  if (visibleText) {
-    let finalVisibleText = state.accumulatedText;
-    if (state.hasMediaFailed && state.mediaErrorSummary) {
-      finalVisibleText += `\n\n${state.mediaErrorSummary}`;
-    }
-    finishText = buildWsStreamContent({
-      reasoningText: state.reasoningText,
-      visibleText: finalVisibleText,
-      finish: true,
-    });
-  } else if (state.reasoningText) {
-    // If the model only emitted reasoning tokens, close the thinking stream
-    // instead of replacing it with a generic completion stub.
-    finishText = buildWsStreamContent({
-      reasoningText: state.reasoningText,
-      visibleText: "",
-      finish: true,
-    });
-  } else if (state.hasMedia) {
-    const mediaVisibleText = state.hasImageMedia && !state.hasFileMedia
-      ? "图片已生成，请查收。"
-      : "文件已发送，请查收。";
-    const fallbackReasoningText = state.waitingModelSeconds > 0
-      ? buildWaitingModelReasoningText(state.waitingModelSeconds)
-      : state.hasImageMedia && !state.hasFileMedia
-        ? "正在生成图片"
-        : "正在整理并发送文件";
-    finishText = buildWsStreamContent({
-      reasoningText: fallbackReasoningText,
-      visibleText: mediaVisibleText,
-      finish: true,
-    });
-  } else if (state.hasMediaFailed && state.mediaErrorSummary) {
-    finishText = state.mediaErrorSummary;
-  } else {
-    finishText = "处理完成。";
-  }
-
   await sendWsReply({
     wsClient,
     frame,
     streamId: state.streamId,
-    text: finishText,
+    text: resolveWsFinalText(state),
     finish: true,
     accountId,
   });
@@ -907,6 +931,49 @@ async function sendWsReply({ wsClient, frame, text, finish = true, streamId, msg
   return resolvedStreamId;
 }
 
+async function pushBackgroundFinalResult({ wsClient, frame, state, accountId }) {
+  if (state.finalPushSent) {
+    return false;
+  }
+  if (state.terminalState !== "active") {
+    logger.info(`[WS:${accountId}] final_push_suppressed`, {
+      reqId: frame?.headers?.req_id,
+      terminalState: state.terminalState,
+      backgroundMode: state.backgroundMode,
+    });
+    return false;
+  }
+
+  const chatId = frame?.body?.chatid || frame?.body?.from?.userid;
+  if (!chatId) {
+    return false;
+  }
+
+  const quota = forecastActiveSendQuota({ accountId, chatId });
+  if (quota.nearLimit || quota.exhausted) {
+    logger.warn(`[WS:${accountId}] Active send quota is ${quota.exhausted ? "exhausted" : "near limit"}`, {
+      chatId,
+      bucket: quota.bucket,
+      used: quota.used,
+      limit: quota.limit,
+      remaining: quota.remaining,
+      replyWindowActive: quota.windowActive ?? false,
+    });
+  }
+
+  const content = buildBackgroundFinalContent(state);
+
+  await withTimeout(
+    wsClient.sendMessage(chatId, buildWsActiveSendBody(content)),
+    REPLY_SEND_TIMEOUT_MS,
+    `Active send timed out (chatId=${chatId})`,
+  );
+
+  state.finalPushSent = true;
+  recordActiveSend({ accountId, chatId });
+  return true;
+}
+
 function resolveOutboundChatId(to) {
   return String(to ?? "")
     .trim()
@@ -970,6 +1037,7 @@ async function flushPendingRepliesViaAgentApi(account) {
         agent: account.agentCredentials,
         ...target,
         text: entry.text,
+        format: "markdown",
       });
       recordOutboundActivity({ accountId: account.accountId });
       logger.info(`[WS:${account.accountId}] Pending reply delivered via Agent API`, {
@@ -981,6 +1049,12 @@ async function flushPendingRepliesViaAgentApi(account) {
       logger.error(`[WS:${account.accountId}] Failed to deliver pending reply via Agent API: ${sendError.message}`, {
         chatId: entry.chatId,
         senderId: entry.senderId,
+      });
+      enqueuePendingReply(account.accountId, {
+        text: entry.text,
+        senderId: entry.senderId,
+        chatId: entry.chatId,
+        isGroupChat: entry.isGroupChat,
       });
     }
   }
@@ -1262,6 +1336,11 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
   const state = {
     accumulatedText: "",
     reasoningText: "",
+    pendingThinkingText: "",
+    pendingStatusDirectiveText: "",
+    latestProgressText: "",
+    progressStatuses: [],
+    progressTimeline: createProgressTimeline(),
     streamId,
     streamCreatedAt: Date.now(),
     replyMediaUrls: [],
@@ -1273,8 +1352,20 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
     mediaErrorSummary: "",
     deliverCalled: false,
     waitingModelSeconds: 0,
+    terminalState: "active",
+    suppressedLateFinal: false,
+    backgroundMode: false,
+    backgroundReason: "",
+    backgroundAckSent: false,
+    finalPushSent: false,
   };
   setMessageState(messageId, state);
+  let lockKey = null;
+
+  let resolveTerminalSignal;
+  const terminalSignal = new Promise((resolve) => {
+    resolveTerminalSignal = resolve;
+  });
 
   // Throttle reasoning and visible text stream updates to avoid exceeding
   // the SDK's per-reqId reply queue limit (100).
@@ -1289,10 +1380,35 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
   let keepaliveTimer = null;
   let rotationTimer = null;
   let waitingModelTimer = null;
-  let waitingModelSeconds = 0;
   let waitingModelActive = false;
+  let requestTimeoutTimer = null;
 
-  const canSendIntermediate = () => streamMessagesSent < MAX_INTERMEDIATE_STREAM_MESSAGES;
+  const canSendIntermediate = () =>
+    state.terminalState === "active" &&
+    !state.backgroundMode &&
+    streamMessagesSent < MAX_INTERMEDIATE_STREAM_MESSAGES;
+
+  const shouldSuppressDispatchOutput = () =>
+    state.terminalState === "timed_out" || state.terminalState === "superseded";
+
+  const logProgressUpdate = (event, extra = {}) => {
+    if (!event?.text) {
+      return;
+    }
+    logger.info(`[WS:${account.accountId}] progress_update`, {
+      msgId: messageId,
+      reqId: frame?.headers?.req_id,
+      senderId,
+      chatId,
+      streamId: state.streamId,
+      elapsedMs: Date.now() - state.streamCreatedAt,
+      progressKind: event.kind,
+      progressText: event.text,
+      terminalState: state.terminalState,
+      suppressedLateFinal: state.suppressedLateFinal,
+      ...extra,
+    });
+  };
 
   const stopWaitingModelUpdates = () => {
     waitingModelActive = false;
@@ -1302,47 +1418,187 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
     }
   };
 
-  const sendWaitingModelUpdate = async (seconds) => {
-    const waitingText = buildWaitingModelContent(seconds);
-    state.waitingModelSeconds = seconds;
+  const syncBackgroundDispatchState = () => {
+    if (!lockKey || !state.backgroundMode) {
+      return;
+    }
+    backgroundDispatchStates.set(lockKey, {
+      messageId,
+      chatId,
+      senderId,
+      streamId: state.streamId,
+      reason: state.backgroundReason,
+      setTerminalState,
+    });
+  };
+
+  const clearBackgroundDispatchState = () => {
+    if (!lockKey) {
+      return;
+    }
+    const currentBackground = backgroundDispatchStates.get(lockKey);
+    if (currentBackground?.messageId === messageId) {
+      backgroundDispatchStates.delete(lockKey);
+    }
+  };
+
+  const sendOrQueueBackgroundMessage = async ({ content, reason }) => {
+    const normalizedContent = String(content ?? "").trim();
+    if (!normalizedContent || state.finalPushSent) {
+      return false;
+    }
+
+    try {
+      await withTimeout(
+        wsClient.sendMessage(chatId, buildWsActiveSendBody(normalizedContent)),
+        REPLY_SEND_TIMEOUT_MS,
+        `Active send timed out (chatId=${chatId})`,
+      );
+      state.finalPushSent = true;
+      recordActiveSend({ accountId: account.accountId, chatId });
+      return true;
+    } catch (error) {
+      logger.warn(`[WS] ${reason} failed, enqueuing for retry: ${error.message}`, {
+        accountId: account.accountId,
+        chatId,
+        senderId,
+        backgroundMode: state.backgroundMode,
+      });
+      enqueuePendingReply(account.accountId, {
+        text: normalizedContent,
+        senderId,
+        chatId,
+        isGroupChat,
+      });
+      state.finalPushSent = true;
+      return false;
+    }
+  };
+
+  const maybeEnterBackgroundMode = async ({ elapsedMs, visibleText = "" } = {}) => {
+    const decision = shouldUseBackgroundMode({
+      elapsedMs,
+      statuses: state.progressStatuses,
+      visibleText,
+    });
+    if (!decision.enabled) {
+      return false;
+    }
+    if (!state.backgroundMode) {
+      state.backgroundMode = true;
+      state.backgroundReason = decision.reason;
+      syncBackgroundDispatchState();
+    }
+    if (state.backgroundAckSent) {
+      return true;
+    }
+
+    cancelPendingTimers();
+    state.backgroundAckSent = true;
+    state.latestProgressText = getBackgroundAckText();
     lastStreamSentAt = Date.now();
-    lastNonEmptyStreamText = waitingText;
+    lastNonEmptyStreamText = state.latestProgressText;
+    try {
+      streamMessagesSent += 1;
+      await sendWsReply({
+        wsClient,
+        frame,
+        streamId: state.streamId,
+        text: state.latestProgressText,
+        finish: true,
+        accountId: account.accountId,
+      });
+
+      logProgressUpdate(
+        { kind: "background", text: state.latestProgressText },
+        { backgroundMode: true, backgroundReason: decision.reason },
+      );
+    } catch (error) {
+      logger.warn(`[WS] Background ack send failed (non-fatal): ${error.message}`);
+    }
+    return true;
+  };
+
+  const sendWaitingModelUpdate = async (progressEvent) => {
+    if (!progressEvent || progressEvent.kind === "none" || !progressEvent.text) {
+      return;
+    }
+    if (state.terminalState !== "active" && progressEvent.kind !== "timeout") {
+      return;
+    }
+    const elapsedMs = Date.now() - state.streamCreatedAt;
+    const backgroundElapsedMs =
+      progressEvent.kind === "generic" && progressEvent.text === getBackgroundAckText()
+        ? Math.max(elapsedMs, 2_001)
+        : elapsedMs;
+    if (
+      await maybeEnterBackgroundMode({
+        elapsedMs: backgroundElapsedMs,
+        visibleText: progressEvent.text,
+      })
+    ) {
+      return;
+    }
+    const progressText = progressEvent.text;
+    lastStreamSentAt = Date.now();
+    lastNonEmptyStreamText = progressText;
+    state.latestProgressText = progressText;
     try {
       streamMessagesSent++;
       await sendWsReply({
         wsClient,
         frame,
         streamId: state.streamId,
-        text: waitingText,
-        finish: false,
+        text: progressText,
+        finish: progressEvent.kind === "timeout",
         accountId: account.accountId,
       });
+      logProgressUpdate(progressEvent);
       logPerf("waiting_model_forwarded", {
-        seconds,
+        progressKind: progressEvent.kind,
+        progressText,
         streamMessagesSent,
-        chars: waitingText.length,
+        chars: progressText.length,
       });
     } catch (error) {
       logger.warn(`[WS] Waiting-model stream send failed (non-fatal): ${error.message}`);
+    } finally {
+      if (progressEvent.kind === "timeout") {
+        setTerminalState("timed_out", { preserveTimeline: true });
+      }
     }
   };
 
-  const scheduleWaitingModelUpdate = () => {
+  const scheduleWaitingModelUpdate = (nextDueInMs = null) => {
     if (!waitingModelActive) {
       return;
     }
     if (waitingModelTimer) {
       clearTimeout(waitingModelTimer);
     }
+    const computedDelayMs =
+      nextDueInMs ??
+      (state.progressTimeline.nextWakeAtMs == null
+        ? null
+        : Math.max(0, state.progressTimeline.nextWakeAtMs - (Date.now() - state.streamCreatedAt)));
+    if (computedDelayMs == null) {
+      return;
+    }
     waitingModelTimer = setTimeout(async () => {
       waitingModelTimer = null;
       if (!waitingModelActive || !canSendIntermediate()) {
         return;
       }
-      waitingModelSeconds += 1;
-      await sendWaitingModelUpdate(waitingModelSeconds);
-      scheduleWaitingModelUpdate();
-    }, WAITING_MODEL_TICK_MS);
+      const progressEvent = nextProgressMessage(
+        state.progressTimeline,
+        Date.now() - state.streamCreatedAt,
+        state.progressStatuses,
+      );
+      await sendWaitingModelUpdate(progressEvent);
+      if (waitingModelActive && state.terminalState === "active") {
+        scheduleWaitingModelUpdate(progressEvent.nextDueInMs);
+      }
+    }, computedDelayMs);
   };
 
   const sendReasoningUpdate = async () => {
@@ -1350,9 +1606,8 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
     lastReasoningSendAt = Date.now();
     lastStreamSentAt = lastReasoningSendAt;
     const streamText = buildWsStreamContent({
-      reasoningText: state.reasoningText,
+      progressText: state.latestProgressText,
       visibleText: state.accumulatedText,
-      finish: false,
     });
     if (streamText) {
       lastNonEmptyStreamText = streamText;
@@ -1385,9 +1640,8 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
     lastStreamSentAt = lastVisibleSendAt;
     const visibleText = state.accumulatedText;
     const streamText = buildWsStreamContent({
-      reasoningText: state.reasoningText,
+      progressText: state.latestProgressText,
       visibleText,
-      finish: false,
     });
     if (streamText) {
       lastNonEmptyStreamText = streamText;
@@ -1431,9 +1685,8 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
     if (hadPendingReasoning) {
       const visibleText = hadPendingVisible ? state.accumulatedText : lastForwardedVisibleText;
       const streamText = buildWsStreamContent({
-        reasoningText: state.reasoningText,
+        progressText: state.latestProgressText,
         visibleText,
-        finish: false,
       });
       if (!streamText || streamText === lastNonEmptyStreamText) {
         return;
@@ -1486,7 +1739,7 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
           logger.debug(`[WS] Sending stream keepalive after deferred wait (idle ${Math.round((Date.now() - lastStreamSentAt) / 1000)}s)`);
           lastStreamSentAt = Date.now();
           const keepaliveText = resolveWsKeepaliveContent({
-            reasoningText: state.reasoningText,
+            progressText: state.latestProgressText,
             visibleText: state.accumulatedText,
             lastStreamText: lastNonEmptyStreamText,
           });
@@ -1513,7 +1766,7 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
       logger.debug(`[WS] Sending stream keepalive (idle ${Math.round(idle / 1000)}s)`);
       lastStreamSentAt = Date.now();
       const keepaliveText = resolveWsKeepaliveContent({
-        reasoningText: state.reasoningText,
+        progressText: state.latestProgressText,
         visibleText: state.accumulatedText,
         lastStreamText: lastNonEmptyStreamText,
       });
@@ -1546,13 +1799,13 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
 
     const oldStreamId = state.streamId;
     const hasVisibleText = Boolean(stripThinkTags(state.accumulatedText));
+    const carryoverProgressText = state.latestProgressText;
 
     // Build finish content.  When still in the thinking phase (no visible
     // text yet), append a small marker so the finished message is not empty.
     const finishText = buildWsStreamContent({
-      reasoningText: state.reasoningText,
+      progressText: state.latestProgressText,
       visibleText: hasVisibleText ? state.accumulatedText : "⏳ 处理中…",
-      finish: true,
     });
 
     try {
@@ -1575,18 +1828,36 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
     state.streamCreatedAt = Date.now();
     state.accumulatedText = "";
     state.reasoningText = "";
+    state.latestProgressText = carryoverProgressText;
 
     // Reset per-stream counters.
     streamMessagesSent = 0;
     lastStreamSentAt = Date.now();
     lastReasoningSendAt = 0;
     lastVisibleSendAt = 0;
-    lastNonEmptyStreamText = "";
+    lastNonEmptyStreamText = carryoverProgressText || "";
     lastForwardedVisibleText = "";
 
     if (reqIdStore) reqIdStore.set(chatId, newStreamId);
 
     logPerf("stream_rotated", { oldStreamId, newStreamId });
+
+    if (carryoverProgressText) {
+      try {
+        streamMessagesSent++;
+        await sendWsReply({
+          wsClient,
+          frame,
+          streamId: newStreamId,
+          text: carryoverProgressText,
+          finish: false,
+          accountId: account.accountId,
+        });
+        lastStreamSentAt = Date.now();
+      } catch (error) {
+        logger.warn(`[WS] Stream rotation: failed to seed new progress stream: ${error.message}`);
+      }
+    }
 
     // Re-arm timers for the new stream.
     scheduleRotation();
@@ -1626,24 +1897,34 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
     stopWaitingModelUpdates();
   };
 
+  const setTerminalState = (nextState, { preserveTimeline = false } = {}) => {
+    if (state.terminalState !== "active") {
+      return false;
+    }
+    state.terminalState = nextState;
+    if (!preserveTimeline) {
+      setProgressTerminalState(state.progressTimeline, nextState);
+    }
+    cancelPendingTimers();
+    resolveTerminalSignal?.({
+      type: "interrupted",
+      terminalState: nextState,
+    });
+    return true;
+  };
+
   const cleanupState = () => {
+    if (requestTimeoutTimer) {
+      clearTimeout(requestTimeoutTimer);
+      requestTimeoutTimer = null;
+    }
+    clearBackgroundDispatchState();
     deleteMessageState(messageId);
     cancelPendingTimers();
   };
 
   if (account.sendThinkingMessage !== false) {
     waitingModelActive = true;
-    waitingModelSeconds = 1;
-    state.waitingModelSeconds = waitingModelSeconds;
-    await sendThinkingReply({
-      wsClient,
-      frame,
-      streamId,
-      text: buildWaitingModelContent(waitingModelSeconds),
-    });
-    lastNonEmptyStreamText = buildWaitingModelContent(waitingModelSeconds);
-    perfState.thinkingSentAt = Date.now();
-    logPerf("thinking_sent", { streamId });
     scheduleWaitingModelUpdate();
   }
   lastStreamSentAt = Date.now();
@@ -1724,7 +2005,7 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
         mediaCount: mediaList.length,
         ...sourceTiming,
       });
-      await streamContext.run(
+      const dispatchPromise = streamContext.run(
         { streamId, streamKey: peerId, agentId: route.agentId, accountId: account.accountId },
         async () => {
           await core.reply.dispatchReplyWithBufferedBlockDispatcher({
@@ -1733,11 +2014,14 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
             replyOptions: {
               disableBlockStreaming: false,
               onReasoningStream: async (payload) => {
+                if (shouldSuppressDispatchOutput()) {
+                  state.suppressedLateFinal = true;
+                  return;
+                }
                 const nextReasoning = normalizeReasoningStreamText(payload?.text);
                 if (!nextReasoning) {
                   return;
                 }
-                stopWaitingModelUpdates();
                 state.reasoningText = nextReasoning;
                 if (!perfState.firstReasoningReceivedAt) {
                   perfState.firstReasoningReceivedAt = Date.now();
@@ -1745,27 +2029,60 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
                     chars: nextReasoning.length,
                   });
                 }
-
-                // Throttle: skip if sent recently, schedule a trailing update instead.
-                const elapsed = Date.now() - lastReasoningSendAt;
-                if (elapsed < REASONING_STREAM_THROTTLE_MS) {
-                  if (!pendingReasoningTimer) {
-                    pendingReasoningTimer = setTimeout(async () => {
-                      pendingReasoningTimer = null;
-                      await sendReasoningUpdate();
-                    }, REASONING_STREAM_THROTTLE_MS - elapsed);
-                  }
-                  return;
-                }
-                await sendReasoningUpdate();
               },
             },
             dispatcherOptions: {
               deliver: async (payload, info) => {
+                if (shouldSuppressDispatchOutput()) {
+                  state.suppressedLateFinal = true;
+                  logPerf("reply_block_suppressed", {
+                    kind: info?.kind ?? "unknown",
+                    terminalState: state.terminalState,
+                    suppressedLateFinal: true,
+                  });
+                  return;
+                }
                 state.deliverCalled = true;
                 const normalized = normalizeReplyPayload(payload);
-                const chunk = normalized.text;
+                const thinkingState = parseThinkingContent(
+                  `${state.pendingThinkingText}${String(normalized.text ?? "")}`,
+                );
+                state.pendingThinkingText = thinkingState.isThinking
+                  ? `<think>${thinkingState.thinkingContent}`
+                  : "";
+                if (thinkingState.thinkingContent) {
+                  state.reasoningText = thinkingState.thinkingContent;
+                }
+                const extracted = consumeProgressStatuses(
+                  thinkingState.visibleContent,
+                  state.pendingStatusDirectiveText,
+                );
+                state.pendingStatusDirectiveText = extracted.pendingDirectiveText;
+                const chunk = extracted.visibleText;
                 const mediaUrls = normalized.mediaUrls;
+
+                for (const status of extracted.statuses) {
+                  if (!state.progressStatuses.includes(status)) {
+                    state.progressStatuses.push(status);
+                  }
+                }
+
+                await maybeEnterBackgroundMode({
+                  elapsedMs: Date.now() - state.streamCreatedAt,
+                  visibleText: extracted.visibleText,
+                });
+
+                if (!state.backgroundMode && extracted.statuses.length > 0) {
+                  const progressEvent = nextProgressMessage(
+                    state.progressTimeline,
+                    Date.now() - state.streamCreatedAt,
+                    state.progressStatuses,
+                  );
+                  await sendWaitingModelUpdate(progressEvent);
+                  if (waitingModelActive && state.terminalState === "active") {
+                    scheduleWaitingModelUpdate(progressEvent.nextDueInMs);
+                  }
+                }
 
                 if (chunk) {
                   stopWaitingModelUpdates();
@@ -1821,13 +2138,32 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
                 }
               },
               onError: (error, info) => {
+                if (shouldSuppressDispatchOutput()) {
+                  state.suppressedLateFinal = true;
+                  return;
+                }
                 logger.error(`[WS] ${info.kind} reply failed: ${error.message}`);
               },
             },
           });
         },
       );
-
+      dispatchPromise.catch(() => {});
+      const dispatchResult = await Promise.race([
+        dispatchPromise.then(() => ({ type: "completed" }), (error) => ({ type: "error", error })),
+        terminalSignal,
+      ]);
+      if (dispatchResult?.type === "interrupted") {
+        safeCleanup();
+        logPerf("dispatch_interrupted", {
+          terminalState: state.terminalState,
+          suppressedLateFinal: state.suppressedLateFinal,
+        });
+        return;
+      }
+      if (dispatchResult?.type === "error") {
+        throw dispatchResult.error;
+      }
       // Flush the latest throttled snapshot before finish=true so reasoning
       // and visible deltas are not collapsed away by the final frame.
       await flushPendingStreamUpdates();
@@ -1837,17 +2173,27 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
       cancelPendingTimers();
 
       try {
-        await finishThinkingStream({
-          wsClient,
-          frame,
-          state,
-          accountId: account.accountId,
-        });
+        if (state.backgroundMode) {
+          await pushBackgroundFinalResult({
+            wsClient,
+            frame,
+            state,
+            accountId: account.accountId,
+          });
+        } else {
+          await finishThinkingStream({
+            wsClient,
+            frame,
+            state,
+            accountId: account.accountId,
+          });
+        }
         perfState.finalReplySentAt = Date.now();
         logPerf("final_reply_sent", {
           textLength: state.accumulatedText.length,
           hasMedia: state.hasMedia,
           hasMediaFailed: state.hasMediaFailed,
+          backgroundMode: state.backgroundMode,
         });
       } catch (sendError) {
         logger.warn(`[WS] Final reply send failed, enqueuing for retry: ${sendError.message}`, {
@@ -1855,7 +2201,15 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
           chatId,
           senderId,
         });
-        if (state.accumulatedText) {
+        if (state.backgroundMode) {
+          enqueuePendingReply(account.accountId, {
+            text: buildBackgroundFinalContent(state),
+            senderId,
+            chatId,
+            isGroupChat,
+          });
+          state.finalPushSent = true;
+        } else if (state.accumulatedText) {
           enqueuePendingReply(account.accountId, {
             text: state.accumulatedText,
             senderId,
@@ -1876,7 +2230,17 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
       logPerf("dispatch_failed", {
         error: error.message,
       });
+      setProgressTerminalState(state.progressTimeline, "failed");
+      state.terminalState = "failed";
       try {
+        if (state.backgroundMode) {
+          await sendOrQueueBackgroundMessage({
+            content: buildBackgroundFailureContent({ state, error }),
+            reason: "Background failure notice",
+          });
+          safeCleanup();
+          return;
+        }
         // Ensure the user sees an error message, not "处理完成。"
         if (!stripThinkTags(state.accumulatedText) && !state.hasMedia) {
           state.accumulatedText = `⚠️ 处理出错：${error.message}`;
@@ -1902,12 +2266,57 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
     }
   };
 
-  const lockKey = `${account.accountId}:${peerId}`;
+  lockKey = `${account.accountId}:${peerId}`;
   const queuedAt = Date.now();
+  activeDispatchControllers.get(lockKey)?.supersede();
+  const dispatchController = {
+    supersede: () => {
+      const changed = setTerminalState("superseded");
+      if (changed) {
+        logPerf("dispatch_superseded", {
+          terminalState: state.terminalState,
+        });
+      }
+      return changed;
+    },
+    timeout: async () => {
+      if (state.terminalState !== "active") {
+        return false;
+      }
+      const progressEvent = createForcedTimeoutEvent(
+        state.progressTimeline,
+        Date.now() - state.streamCreatedAt,
+      );
+      if (progressEvent.kind !== "none") {
+        await sendWaitingModelUpdate(progressEvent);
+        logPerf("dispatch_timed_out", {
+          terminalState: state.terminalState,
+        });
+        return true;
+      }
+      const changed = setTerminalState("timed_out", { preserveTimeline: true });
+      if (changed) {
+        logPerf("dispatch_timed_out", {
+          terminalState: state.terminalState,
+        });
+      }
+      return changed;
+    },
+  };
   const previous = dispatchLocks.get(lockKey) ?? Promise.resolve();
   const current = previous.then(
     async () => {
       const queueWaitMs = Date.now() - queuedAt;
+      activeDispatchControllers.set(lockKey, dispatchController);
+      const requestTimeoutMs = getWecomTestOverrides().messageProcessTimeoutMs ?? MESSAGE_PROCESS_TIMEOUT_MS;
+      if (Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0) {
+        requestTimeoutTimer = setTimeout(() => {
+          void dispatchController.timeout();
+        }, requestTimeoutMs);
+        if (typeof requestTimeoutTimer === "object" && "unref" in requestTimeoutTimer) {
+          requestTimeoutTimer.unref();
+        }
+      }
       if (queueWaitMs >= 50) {
         logPerf("dispatch_lock_acquired", { queueWaitMs });
       }
@@ -1915,6 +2324,16 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
     },
     async () => {
       const queueWaitMs = Date.now() - queuedAt;
+      activeDispatchControllers.set(lockKey, dispatchController);
+      const requestTimeoutMs = getWecomTestOverrides().messageProcessTimeoutMs ?? MESSAGE_PROCESS_TIMEOUT_MS;
+      if (Number.isFinite(requestTimeoutMs) && requestTimeoutMs > 0) {
+        requestTimeoutTimer = setTimeout(() => {
+          void dispatchController.timeout();
+        }, requestTimeoutMs);
+        if (typeof requestTimeoutTimer === "object" && "unref" in requestTimeoutTimer) {
+          requestTimeoutTimer.unref();
+        }
+      }
       if (queueWaitMs >= 50) {
         logPerf("dispatch_lock_acquired", { queueWaitMs, previousFailed: true });
       }
@@ -1923,6 +2342,9 @@ async function processWsMessage({ frame, account, config, runtime, wsClient, req
   );
   dispatchLocks.set(lockKey, current);
   current.finally(() => {
+    if (activeDispatchControllers.get(lockKey) === dispatchController) {
+      activeDispatchControllers.delete(lockKey);
+    }
     if (dispatchLocks.get(lockKey) === current) {
       dispatchLocks.delete(lockKey);
     }
@@ -2032,13 +2454,18 @@ export async function startWsMonitor({ account, config, runtime, abortSignal, ws
     });
 
     wsClient.on("message", async (frame) => {
+      const processTimeoutMs = getWecomTestOverrides().messageProcessTimeoutMs ?? MESSAGE_PROCESS_TIMEOUT_MS;
       try {
         await withTimeout(
           processWsMessage({ frame, account, config, runtime, wsClient, reqIdStore }),
-          MESSAGE_PROCESS_TIMEOUT_MS,
+          processTimeoutMs,
           `Message processing timed out (msgId=${frame?.body?.msgid ?? "unknown"})`,
         );
       } catch (error) {
+        if (error.message.includes("Message processing timed out")) {
+          const lockKey = resolveDispatchLockKey(account.accountId, frame?.body);
+          activeDispatchControllers.get(lockKey)?.timeout?.();
+        }
         logger.error(`[WS:${account.accountId}] Failed to process inbound message: ${error.message}`);
       }
     });

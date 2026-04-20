@@ -8,9 +8,14 @@ const runtimeState = {
   channelRuntime: null,
   ensuredDynamicAgentIds: new Set(),
   ensureDynamicAgentWriteQueue: Promise.resolve(),
+  wecomTestOverrides: {
+    messageProcessTimeoutMs: null,
+  },
 };
 
 export const dispatchLocks = new Map();
+export const activeDispatchControllers = new Map();
+export const backgroundDispatchStates = new Map();
 export const streamContext = new AsyncLocalStorage();
 
 export function setRuntime(runtime) {
@@ -52,6 +57,17 @@ export function setEnsureDynamicAgentWriteQueue(queuePromise) {
   runtimeState.ensureDynamicAgentWriteQueue = queuePromise;
 }
 
+export function getWecomTestOverrides() {
+  return runtimeState.wecomTestOverrides;
+}
+
+export function setWecomTestOverrides(overrides = {}) {
+  runtimeState.wecomTestOverrides = {
+    ...runtimeState.wecomTestOverrides,
+    ...overrides,
+  };
+}
+
 function resolveEffectiveAccountId(accountId) {
   if (accountId) {
     return accountId;
@@ -89,5 +105,10 @@ export function resetStateForTesting() {
   runtimeState.channelRuntime = null;
   runtimeState.ensuredDynamicAgentIds = new Set();
   runtimeState.ensureDynamicAgentWriteQueue = Promise.resolve();
+  runtimeState.wecomTestOverrides = {
+    messageProcessTimeoutMs: null,
+  };
   dispatchLocks.clear();
+  activeDispatchControllers.clear();
+  backgroundDispatchStates.clear();
 }

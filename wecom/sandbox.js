@@ -1,6 +1,15 @@
 import { realpath } from "node:fs/promises";
 import path from "node:path";
 
+async function normalizeSandboxPath(targetPath) {
+  const resolved = path.resolve(targetPath);
+  try {
+    return await realpath(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 /**
  * Resolve the allowed sandbox roots for outbound file access.
  *
@@ -38,18 +47,10 @@ export async function assertPathInsideSandbox(filePath, allowedRoots) {
     throw new Error("Sandbox violation: empty file path");
   }
 
-  const resolved = path.resolve(filePath);
-
-  // Resolve symlinks when possible; fall back to lexical resolve.
-  let real;
-  try {
-    real = await realpath(resolved);
-  } catch {
-    real = resolved;
-  }
+  const real = await normalizeSandboxPath(filePath);
 
   for (const root of allowedRoots) {
-    const resolvedRoot = path.resolve(root);
+    const resolvedRoot = await normalizeSandboxPath(root);
     // Ensure trailing separator so "/workspace-x" doesn't match "/workspace-xyz".
     if (real === resolvedRoot || real.startsWith(resolvedRoot + path.sep)) {
       return;

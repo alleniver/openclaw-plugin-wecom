@@ -22,7 +22,7 @@
 | DM 准入策略（pairing / open / allowlist / disabled） | ✅ | ✅ |
 | 群聊准入策略（open / allowlist / disabled） | ✅ | ✅ |
 | 按群配置发送者白名单 | ✅ | ✅ |
-| 思考占位（`<think>` 占位符） | ✅ | ✅ |
+| 友好进度提示（慢请求状态反馈） | ✅ | ✅ |
 | CLI 交互式配置向导 | ✅ | ✅ |
 | **多账号管理**（多 Bot 独立配置、共享字段继承） | ❌ | ✅ |
 | **动态 Agent 路由**（按用户 / 群自动隔离会话与工作区） | ❌ | ✅ |
@@ -182,7 +182,7 @@ npm test
 | `channels.wecom.botId` | string | 是 | 企业微信 AI 机器人 Bot ID |
 | `channels.wecom.secret` | string | 是 | 企业微信 AI 机器人 Secret |
 | `channels.wecom.websocketUrl` | string | 否 | WS 地址，默认 `wss://openws.work.weixin.qq.com` |
-| `channels.wecom.sendThinkingMessage` | boolean | 否 | 是否先发送 `<think></think>` 占位，默认 `true` |
+| `channels.wecom.sendThinkingMessage` | boolean | 否 | 是否为慢请求发送友好进度提示，默认 `true` |
 | `channels.wecom.welcomeMessage` | string | 否 | 进入会话欢迎语（非空时固定使用该字符串） |
 | `channels.wecom.welcomeMessagesFile` | string | 否 | 欢迎语列表文件路径。支持：`{ "messages": [ ... ] }` 或顶层数组；每条欢迎语可为**一行一个字符串的数组**（推荐，易读），或单条字符串（可含 `\\n`）。相对路径基于 OpenClaw 状态目录（`~/.openclaw` 或 `OPENCLAW_STATE_DIR`）。未设置 `welcomeMessage` 时从该文件随机选取；**修改文件后无需重启服务**（按 mtime 自动重读） |
 | `channels.wecom.adminUsers` | string[] | 否 | 管理员用户 ID，可绕过命令白名单 |
@@ -376,11 +376,27 @@ Webhook 只负责群通知。
 被动回复统一走 WebSocket `replyStream`：
 
 - 文本内容支持 Markdown
-- `<thinking>`、`<thought>` 等变体会被规范化为 `<think>`
-- 可先发送 `<think></think>` 占位（配置 `sendThinkingMessage`）
-- 思考流式更新采用 800ms 节流，防止 SDK 队列溢出
+- 不再向终端用户直接透出 raw `<think>` / reasoning 内容
+- `sendThinkingMessage` 打开时，会在慢请求期间发送友好进度提示，而不是 `<think>` 占位
+- 可解析隐藏状态指令 `[[wecom_status:...]]`，并在需要时提升为用户可见的业务阶段状态
+- 友好进度默认节奏：约 2s 后 `⏳ 收到，我先帮你看一下`，约 8s 后优先业务状态，否则提示 `⏳ 我还在继续处理，稍等我一下`，约 30s / 90s 再给出长耗时安抚，约 180s 超时收口
+- 同一请求的中间进度默认最多 4 次，其中会为超时收口预留名额
+- 若同一用户在上一条私聊未完成时又发起新请求，旧请求会被标记为 superseded，后续迟到结果不会再回给用户
+- 内部协议仍保持 `[[wecom_status:...]]` 原样不变，emoji 和更自然的语气只发生在插件展示层
 - 最终回复 `finish=true` 时可附带图片 `msg_item`
 - 若最终回复包含 WS 不支持的媒体（文件等），会先文本提示再通过 Agent API 补发
+
+### 隐藏进度协议
+
+Workspace 或 skill 可以输出隐藏状态指令，插件会负责剥离原文并按节奏转成用户可见的进度提示：
+
+```text
+[[wecom_status:正在确认身份]]
+[[wecom_status:正在查询订单信息]]
+[[wecom_status:正在整理结果]]
+```
+
+这类指令不会原样发送给企微用户；callback 出站和 WS 出站都会在最终文本里移除它们，并屏蔽 `<thinking>` / `<think>` 内容。
 
 本插件会自动解析模型输出中的 `MEDIA:` / `FILE:` 指令，并在回复完成后上传对应文件：
 

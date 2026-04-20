@@ -8,9 +8,9 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, it } from "node:test";
 import { logger } from "../logger.js";
 import { wecomChannelPlugin } from "../wecom/channel-plugin.js";
-import { DEFAULT_WELCOME_MESSAGES } from "../wecom/constants.js";
+import { DEFAULT_WELCOME_MESSAGES, setApiBaseUrl } from "../wecom/constants.js";
 import { getAccountTelemetry, resetRuntimeTelemetryForTesting } from "../wecom/runtime-telemetry.js";
-import { resetStateForTesting, setOpenclawConfig, setRuntime } from "../wecom/state.js";
+import { resetStateForTesting, setOpenclawConfig, setRuntime, setWecomTestOverrides } from "../wecom/state.js";
 import { startWsMonitor } from "../wecom/ws-monitor.js";
 import { resetWsStateForTesting, setWsClient } from "../wecom/ws-state.js";
 
@@ -49,6 +49,7 @@ class FakeWsClient extends EventEmitter {
       content,
       finish,
       msgItem,
+      recordedAt: Date.now(),
     });
     return { headers: { req_id: `reply-${streamId}` } };
   }
@@ -330,13 +331,15 @@ async function startHarness({
   };
 }
 
-async function createAgentApiServer() {
+async function createAgentApiServer({ failMessageSendCount = 0 } = {}) {
   const calls = {
     getToken: 0,
     uploads: [],
     sends: [],
+    failedSends: [],
     appchatSends: [],
   };
+  let remainingMessageSendFailures = failMessageSendCount;
 
   const server = createServer(async (req, res) => {
     const url = new URL(req.url, "http://127.0.0.1");
@@ -364,7 +367,16 @@ async function createAgentApiServer() {
     }
 
     if (url.pathname === "/cgi-bin/message/send") {
-      calls.sends.push(JSON.parse(bodyBuffer.toString("utf8")));
+      const payload = JSON.parse(bodyBuffer.toString("utf8"));
+      if (remainingMessageSendFailures > 0) {
+        remainingMessageSendFailures -= 1;
+        calls.failedSends.push(payload);
+        res.setHeader("Content-Type", "application/json");
+        res.end(JSON.stringify({ errcode: 50001, errmsg: "transient send failure" }));
+        return;
+      }
+
+      calls.sends.push(payload);
       res.setHeader("Content-Type", "application/json");
       res.end(JSON.stringify({ errcode: 0, errmsg: "ok" }));
       return;
@@ -387,6 +399,9 @@ async function createAgentApiServer() {
   return {
     calls,
     apiBaseUrl: `http://127.0.0.1:${address.port}`,
+    setFailMessageSendCount(count) {
+      remainingMessageSendFailures = Number(count) || 0;
+    },
     async close() {
       await new Promise((resolve, reject) => server.close((error) => (error ? reject(error) : resolve())));
     },
@@ -708,7 +723,7 @@ describe("WS e2e", () => {
       const finals = harness.wsClient.replyStreamCalls.filter((c) => c.finish);
       assert.ok(finals.length >= 1);
       assert.ok(finals[0].content.includes("图片已生成，请查收。"));
-      assert.ok(finals[0].content.includes("<think>"));
+      assert.ok(!finals[0].content.includes("<think>"));
     } finally {
       await harness.stop();
     }
@@ -1083,7 +1098,7 @@ describe("WS e2e", () => {
     }
   });
 
-  it("matches the official dynamic thinking stream behavior", async () => {
+  it("shows friendly progress instead of raw think content", async () => {
     const harness = await startHarness({
       configOverrides: {
         sendThinkingMessage: true,
@@ -1109,34 +1124,28 @@ describe("WS e2e", () => {
         }),
       );
 
-      await eventually(() => assert.equal(harness.wsClient.replyStreamCalls.length, 3));
+      await eventually(() => assert.equal(harness.wsClient.replyStreamCalls.length, 1));
 
-      const [thinkingFrame, streamingFrame, finalFrame] = harness.wsClient.replyStreamCalls;
-
-      assert.equal(thinkingFrame.content, "<think>等待模型响应 1s");
-      assert.equal(thinkingFrame.finish, false);
-
-      assert.equal(streamingFrame.streamId, thinkingFrame.streamId);
-      assert.equal(streamingFrame.content, "<think>先分析问题");
-      assert.equal(streamingFrame.finish, false);
-
-      assert.equal(finalFrame.streamId, thinkingFrame.streamId);
-      assert.equal(finalFrame.content, "<think>先分析问题，再给出结论</think>\n**最终答案**");
+      const [finalFrame] = harness.wsClient.replyStreamCalls;
+      assert.equal(finalFrame.content, "**最终答案**");
       assert.equal(finalFrame.finish, true);
     } finally {
       await harness.stop();
     }
   });
 
-  it("bridges OpenClaw reasoning stream into WeCom think frames", async () => {
+  it("keeps slow final answers in the current stream instead of switching to a background push", async () => {
     const harness = await startHarness({
       configOverrides: {
         sendThinkingMessage: true,
       },
       dispatchReply: async ({ dispatcherOptions, replyOptions }) => {
         await replyOptions?.onReasoningStream?.({ text: "Reasoning:\n_先分析问题_" });
-        await replyOptions?.onReasoningStream?.({ text: "Reasoning:\n_先分析问题_\n_再给出结论_" });
-        await dispatcherOptions.deliver({ text: "**最终答案**" }, { kind: "final" });
+        await delay(8_200);
+        await dispatcherOptions.deliver(
+          { text: "[[wecom_status:正在查询订单信息]]\n**最终答案**" },
+          { kind: "final" },
+        );
       },
     });
 
@@ -1149,40 +1158,37 @@ describe("WS e2e", () => {
         }),
       );
 
-      await eventually(() => assert.equal(harness.wsClient.replyStreamCalls.length, 4));
+      await eventually(() => assert.equal(harness.wsClient.replyStreamCalls.length, 1), {
+        timeoutMs: 6_000,
+      });
+      assert.equal(
+        harness.wsClient.replyStreamCalls[0].content,
+        "⏳ 我先帮你看一下",
+      );
 
-      const [thinkingFrame, reasoningFrame1, reasoningFrame2, finalFrame] =
-        harness.wsClient.replyStreamCalls;
-
-      assert.equal(thinkingFrame.content, "<think>等待模型响应 1s");
-      assert.equal(thinkingFrame.finish, false);
-
-      assert.equal(reasoningFrame1.streamId, thinkingFrame.streamId);
-      assert.equal(reasoningFrame1.content, "<think>先分析问题");
-      assert.equal(reasoningFrame1.finish, false);
-
-      assert.equal(reasoningFrame2.streamId, thinkingFrame.streamId);
-      assert.equal(reasoningFrame2.content, "<think>先分析问题\n再给出结论");
-      assert.equal(reasoningFrame2.finish, false);
-
-      assert.equal(finalFrame.streamId, thinkingFrame.streamId);
-      assert.equal(finalFrame.content, "<think>先分析问题\n再给出结论</think>\n**最终答案**");
-      assert.equal(finalFrame.finish, true);
+      await eventually(() => {
+        const finalFrames = harness.wsClient.replyStreamCalls.filter((entry) => entry.finish);
+        assert.equal(finalFrames.at(-1)?.content, "**最终答案**");
+      }, {
+        timeoutMs: 12_000,
+      });
+      assert.equal(harness.wsClient.sendMessageCalls.length, 0);
     } finally {
       await harness.stop();
     }
   });
 
-  it("updates the waiting stream every second and stops once the first reasoning token arrives", async () => {
+  it("keeps the final result in the same reply flow after friendly progress starts", async () => {
     const harness = await startHarness({
       configOverrides: {
         sendThinkingMessage: true,
       },
-      dispatchReply: async ({ dispatcherOptions, replyOptions }) => {
-        await delay(1_100);
-        await replyOptions?.onReasoningStream?.({ text: "Reasoning:\n_先分析问题_" });
-        await delay(1_200);
-        await dispatcherOptions.deliver({ text: "**最终答案**" }, { kind: "final" });
+      dispatchReply: async ({ dispatcherOptions }) => {
+        await delay(2_100);
+        await dispatcherOptions.deliver(
+          { text: "[[wecom_status:正在查询订单信息]]\n订单结果正文" },
+          { kind: "final" },
+        );
       },
     });
 
@@ -1191,33 +1197,304 @@ describe("WS e2e", () => {
         "message",
         createMessageFrame({
           msgtype: "text",
-          text: { content: "请开始计时" },
+          text: { content: "帮我查订单" },
         }),
       );
 
-      await eventually(() => assert.equal(harness.wsClient.replyStreamCalls.length, 4), {
-        timeoutMs: 5_000,
+      const startedAt = Date.now();
+      while (Date.now() - startedAt < 2_000) {
+        assert.equal(harness.wsClient.replyStreamCalls.length, 0);
+        await delay(10);
+      }
+
+      await eventually(() => assert.equal(harness.wsClient.replyStreamCalls.length, 1), {
+        timeoutMs: 6_000,
+      });
+      const ackElapsedMs = harness.wsClient.replyStreamCalls[0].recordedAt - startedAt;
+      assert.ok(ackElapsedMs >= 2_000, `expected background ack at or after 2000ms, got ${ackElapsedMs}ms`);
+      assert.equal(
+        harness.wsClient.replyStreamCalls[0].content,
+        "⏳ 我先帮你看一下",
+      );
+
+      await eventually(() => {
+        const finalFrames = harness.wsClient.replyStreamCalls.filter((entry) => entry.finish);
+        assert.equal(finalFrames.at(-1)?.content, "订单结果正文");
+      }, {
+        timeoutMs: 6_000,
+      });
+      assert.equal(harness.wsClient.sendMessageCalls.length, 0);
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it("does not leak split status directives into the WS reply stream", async () => {
+    const harness = await startHarness({
+      configOverrides: {
+        sendThinkingMessage: true,
+      },
+      dispatchReply: async ({ dispatcherOptions }) => {
+        await dispatcherOptions.deliver({ text: "[[wecom_st" }, { kind: "stream" });
+        await delay(20);
+        await dispatcherOptions.deliver(
+          { text: "atus:正在确认你的身份信息]]\n请提供合同号" },
+          { kind: "final" },
+        );
+      },
+    });
+
+    try {
+      harness.wsClient.emit(
+        "message",
+        createMessageFrame({
+          msgtype: "text",
+          text: { content: "合同" },
+        }),
+      );
+
+      await eventually(() => {
+        const finalFrames = harness.wsClient.replyStreamCalls.filter((entry) => entry.finish);
+        assert.equal(finalFrames.at(-1)?.content, "请提供合同号");
+      }, {
+        timeoutMs: 2_000,
+      });
+      assert.equal(
+        harness.wsClient.replyStreamCalls.some((entry) => /\[\[wecom_status:/.test(entry.content)),
+        false,
+      );
+    } finally {
+      await harness.stop();
+    }
+  });
+
+  it("does not late-push a timed out background request", async () => {
+    setWecomTestOverrides({
+      messageProcessTimeoutMs: 2_250,
+    });
+    const harness = await startHarness({
+      configOverrides: {
+        sendThinkingMessage: true,
+      },
+      dispatchReply: async ({ dispatcherOptions }) => {
+        await delay(2_400);
+        await dispatcherOptions.deliver(
+          { text: "[[wecom_status:正在查询订单信息]]\n超时后的旧结果" },
+          { kind: "final" },
+        );
+      },
+    });
+
+    try {
+      harness.wsClient.emit(
+        "message",
+        createMessageFrame({
+          msgtype: "text",
+          text: { content: "超时的慢消息" },
+        }),
+      );
+
+      await eventually(() => assert.equal(harness.wsClient.replyStreamCalls.length, 1), {
+        timeoutMs: 6_000,
       });
 
-      const [waiting1, waiting2, reasoningFrame, finalFrame] = harness.wsClient.replyStreamCalls;
+      await delay(700);
+      assert.equal(harness.wsClient.sendMessageCalls.length, 0);
+      assert.deepEqual(
+        harness.wsClient.replyStreamCalls.filter((entry) => entry.finish).map((entry) => entry.content),
+        ["⚠️ 我这边这次查得有点久，先停在这里。你可以稍后再发我一次，或者把范围说得更具体一点，我继续帮你看。"],
+      );
+    } finally {
+      await harness.stop();
+    }
+  });
 
-      assert.equal(waiting1.content, "<think>等待模型响应 1s");
-      assert.equal(waiting1.finish, false);
+  it("sends a failure recovery message for a failed background request", async () => {
+    const harness = await startHarness({
+      configOverrides: {
+        sendThinkingMessage: true,
+      },
+      dispatchReply: async () => {
+        await delay(2_200);
+        throw new Error("模拟后台失败");
+      },
+    });
 
-      assert.equal(waiting2.streamId, waiting1.streamId);
-      assert.equal(waiting2.content, "<think>等待模型响应 1s\n等待模型响应 2s");
-      assert.equal(waiting2.finish, false);
+    try {
+      harness.wsClient.emit(
+        "message",
+        createMessageFrame({
+          msgtype: "text",
+          text: { content: "失败的慢消息" },
+        }),
+      );
 
-      assert.equal(reasoningFrame.streamId, waiting1.streamId);
-      assert.equal(reasoningFrame.content, "<think>先分析问题");
-      assert.equal(reasoningFrame.finish, false);
+      await eventually(() => assert.equal(harness.wsClient.replyStreamCalls.length, 1), {
+        timeoutMs: 6_000,
+      });
 
-      assert.equal(finalFrame.streamId, waiting1.streamId);
-      assert.equal(finalFrame.content, "<think>先分析问题</think>\n**最终答案**");
-      assert.equal(finalFrame.finish, true);
+      await eventually(() => {
+        const finals = harness.wsClient.replyStreamCalls.filter((entry) => entry.finish);
+        assert.equal(finals.at(-1)?.content, "⚠️ 处理出错：模拟后台失败");
+      }, {
+        timeoutMs: 2_000,
+      });
+      assert.equal(harness.wsClient.sendMessageCalls.length, 0);
+    } finally {
+      await harness.stop();
+    }
+  });
 
-      await delay(1_100);
-      assert.equal(harness.wsClient.replyStreamCalls.length, 4);
+  it("queues and flushes a completed result after the final WS reply fails", async () => {
+    const agentApi = await createAgentApiServer({ failMessageSendCount: 1 });
+    let harness;
+    let retryHarness;
+
+    const configOverrides = {
+      sendThinkingMessage: true,
+      network: {
+        apiBaseUrl: agentApi.apiBaseUrl,
+      },
+      agent: {
+        corpId: "wx-test",
+        corpSecret: "corp-secret",
+        agentId: "1000001",
+      },
+    };
+
+    harness = await startHarness({
+      configOverrides,
+      dispatchReply: async ({ dispatcherOptions }) => {
+        await delay(2_100);
+        await dispatcherOptions.deliver(
+          { text: "[[wecom_status:正在查询订单信息]]\n订单结果正文" },
+          { kind: "final" },
+        );
+      },
+    });
+
+    try {
+      const originalReplyStream = harness.wsClient.replyStream.bind(harness.wsClient);
+      harness.wsClient.replyStream = async (frame, streamId, content, finish = false, msgItem) => {
+        if (finish) {
+          throw new Error("模拟最终 WS 回复失败");
+        }
+        return originalReplyStream(frame, streamId, content, finish, msgItem);
+      };
+
+      harness.wsClient.emit(
+        "message",
+        createMessageFrame({
+          msgtype: "text",
+          text: { content: "推送失败后重试" },
+        }),
+      );
+
+      await eventually(() => assert.equal(harness.wsClient.replyStreamCalls.length, 1), {
+        timeoutMs: 6_000,
+      });
+      await delay(400);
+
+      await harness.stop();
+      harness = null;
+
+      retryHarness = await startHarness({
+        configOverrides,
+        replyPayloadFactory: () => null,
+      });
+
+      try {
+        await eventually(() => assert.equal(agentApi.calls.failedSends.length, 1), {
+          timeoutMs: 2_000,
+        });
+        assert.equal(agentApi.calls.sends.length, 0);
+
+        retryHarness.wsClient.emit("authenticated");
+
+        await eventually(() => assert.equal(agentApi.calls.sends.length, 1), {
+          timeoutMs: 2_000,
+        });
+        assert.match(agentApi.calls.sends[0].markdown.content, /订单结果正文/);
+      } finally {
+        await retryHarness.stop();
+        retryHarness = null;
+      }
+    } finally {
+      if (harness) {
+        await harness.stop();
+      }
+      if (retryHarness) {
+        await retryHarness.stop();
+      }
+      setApiBaseUrl("");
+      await agentApi.close();
+    }
+  });
+
+  it("does not late-push a superseded background request after a newer DM arrives", async () => {
+    const harness = await startHarness({
+      configOverrides: {
+        sendThinkingMessage: true,
+      },
+      dispatchReply: async ({ ctx, dispatcherOptions }) => {
+        const content = ctx.Body;
+        if (content === "第一条慢消息") {
+          await delay(2_250);
+          await dispatcherOptions.deliver(
+            { text: "[[wecom_status:正在查询订单信息]]\n旧请求结果" },
+            { kind: "final" },
+          );
+          return;
+        }
+        await delay(30);
+        await dispatcherOptions.deliver({ text: "新请求结果" }, { kind: "final" });
+      },
+    });
+
+    try {
+      harness.wsClient.emit(
+        "message",
+        createMessageFrame({
+          msgtype: "text",
+          text: { content: "第一条慢消息" },
+        }),
+      );
+
+      await eventually(() => assert.equal(harness.wsClient.replyStreamCalls.length, 1), {
+        timeoutMs: 6_000,
+      });
+      assert.equal(
+        harness.wsClient.replyStreamCalls[0].content,
+        "⏳ 我先帮你看一下",
+      );
+
+      harness.wsClient.emit(
+        "message",
+        createMessageFrame({
+          msgtype: "text",
+          text: { content: "第二条新消息" },
+        }),
+      );
+
+      await eventually(() => {
+        const finals = harness.wsClient.replyStreamCalls.filter((entry) => entry.finish);
+        assert.deepEqual(
+          finals.map((entry) => entry.content),
+          [
+            "新请求结果",
+          ],
+        );
+      }, { timeoutMs: 1_000 });
+
+      await delay(500);
+      const finals = harness.wsClient.replyStreamCalls.filter((entry) => entry.finish);
+      assert.deepEqual(
+        finals.map((entry) => entry.content),
+        [
+          "新请求结果",
+        ],
+      );
+      assert.equal(harness.wsClient.sendMessageCalls.length, 0);
     } finally {
       await harness.stop();
     }

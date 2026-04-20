@@ -5,7 +5,7 @@ import { wsMonitorTesting } from "../wecom/ws-monitor.js";
 const { finishThinkingStream } = wsMonitorTesting;
 
 describe("finishThinkingStream", () => {
-  it("closes a reasoning-only stream instead of sending a generic completion stub", async () => {
+  it("does not expose reasoning-only content in the final WS frame", async () => {
     const calls = [];
     const wsClient = {
       isConnected: true,
@@ -37,7 +37,7 @@ describe("finishThinkingStream", () => {
     assert.deepEqual(calls[0], {
       frame,
       streamId: "stream-1",
-      content: "<think>先分析问题\n再给出结论</think>",
+      content: "⚠️ 我这边刚才没拿到有效结果，你可以再发我一次，我继续帮你看。",
       finish: true,
       msgItem: undefined,
     });
@@ -78,7 +78,7 @@ describe("finishThinkingStream", () => {
     assert.deepEqual(calls[0], {
       frame,
       streamId: "stream-2",
-      content: "<think>等待模型响应 31s</think>\n图片已生成，请查收。",
+      content: "图片已生成，请查收。",
       finish: true,
       msgItem: undefined,
     });

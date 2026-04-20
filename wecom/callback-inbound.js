@@ -24,12 +24,12 @@ import {
   shouldUseDynamicAgent,
 } from "../dynamic-agent.js";
 import { ensureDynamicAgentListed } from "./workspace-template.js";
-import { normalizeThinkingTags } from "../think-parser.js";
+import { parseThinkingContent } from "../think-parser.js";
 import { MessageDeduplicator, splitTextByByteLimit } from "../utils.js";
 import { recordInboundMessage, recordOutboundActivity } from "./runtime-telemetry.js";
 import { setConfigProxyUrl } from "./http.js";
 import { setApiBaseUrl } from "./constants.js";
-import { dispatchLocks, streamContext } from "./state.js";
+import { activeDispatchControllers, dispatchLocks, streamContext } from "./state.js";
 import {
   CHANNEL_ID,
   CALLBACK_INBOUND_MAX_BODY_BYTES,
@@ -50,6 +50,16 @@ import {
   normalizeReplyMediaUrlForLoad,
   resolveReplyMediaLocalRoots,
 } from "./ws-monitor.js";
+import { getBackgroundAckText, getBackgroundFinalPrefix, shouldUseBackgroundMode } from "./background-mode.js";
+import {
+  consumeProgressStatuses,
+  createProgressTimeline,
+  extractProgressStatuses,
+  NO_VISIBLE_RESULT_FALLBACK_TEXT,
+  nextProgressMessage,
+  setProgressTerminalState,
+} from "./progress-status.js";
+import { getWecomTestOverrides } from "./state.js";
 
 const callbackDeduplicator = new MessageDeduplicator();
 
@@ -194,14 +204,39 @@ async function loadLocalReplyMedia(mediaUrl, config, agentId, runtime) {
 }
 
 function resolveCallbackFinalText(accumulatedText, replyMediaUrls = []) {
-  const normalizedText = normalizeThinkingTags(String(accumulatedText ?? "").trim());
-  if (normalizedText) {
-    return normalizedText;
+  const thinkingState = parseThinkingContent(String(accumulatedText ?? "").trim());
+  const extracted = extractProgressStatuses(thinkingState.visibleContent);
+  if (extracted.visibleText) {
+    return extracted.visibleText;
   }
   if (replyMediaUrls.length > 0) {
     return "";
   }
-  return "模型暂时无法响应，请稍后重试。";
+  return NO_VISIBLE_RESULT_FALLBACK_TEXT;
+}
+
+function resolveBackgroundBusinessLabel(statuses = []) {
+  const normalizedStatuses = Array.isArray(statuses)
+    ? statuses.map((status) => String(status ?? "").trim()).filter(Boolean).reverse()
+    : [];
+
+  for (const status of normalizedStatuses) {
+    if (status.includes("订单")) return "订单";
+    if (status.includes("收款")) return "收款";
+    if (status.includes("库存")) return "库存";
+    if (status.includes("报价")) return "报价";
+    if (status.includes("流转") || status.includes("责任")) return "流转";
+    if (status.includes("统计") || status.includes("分析")) return "分析结果";
+  }
+
+  return "";
+}
+
+function buildCallbackBackgroundFinalText({ finalText, statuses = [] }) {
+  const prefix = getBackgroundFinalPrefix({
+    businessLabel: resolveBackgroundBusinessLabel(statuses),
+  });
+  return finalText ? `${prefix}\n\n${finalText}` : prefix;
 }
 
 // ---------------------------------------------------------------------------
@@ -395,11 +430,191 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
 
   const state = {
     accumulatedText: "",
+    pendingThinkingText: "",
+    pendingStatusDirectiveText: "",
     replyMediaUrls: [],
+    progressStatuses: [],
+    progressTimeline: createProgressTimeline({
+      timeoutMs: getWecomTestOverrides().messageProcessTimeoutMs ?? undefined,
+    }),
     deliveryCount: 0,
     firstDeliveryAt: 0,
+    terminalState: "active",
+    suppressedLateFinal: false,
+    backgroundMode: false,
+    backgroundReason: "",
+    backgroundAckSent: false,
+    finalPushSent: false,
   };
   const streamId = `cb-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const target = isGroupChat ? { chatId } : { toUser: senderId };
+  let progressTimer = null;
+  let progressStopped = false;
+  let resolveTerminalSignal;
+  const terminalSignal = new Promise((resolve) => {
+    resolveTerminalSignal = resolve;
+  });
+
+  const shouldSuppressDispatchOutput = () =>
+    state.terminalState === "timed_out" ||
+    state.terminalState === "superseded" ||
+    state.terminalState === "failed";
+
+  const logProgressUpdate = (event, extra = {}) => {
+    if (!event?.text) {
+      return;
+    }
+    logger.info(`[CB:${account.accountId}] progress_update`, {
+      msgId,
+      senderId,
+      chatId,
+      sessionKey: route.sessionKey,
+      streamId,
+      elapsedMs: Date.now() - dispatchStartedAt,
+      progressKind: event.kind,
+      progressText: event.text,
+      terminalState: state.terminalState,
+      suppressedLateFinal: state.suppressedLateFinal,
+      ...extra,
+    });
+  };
+
+  const sendProgressUpdate = async () => {
+    if (progressStopped || account.sendThinkingMessage === false || !account.agentCredentials) {
+      return;
+    }
+
+    const elapsedMs = Date.now() - dispatchStartedAt;
+    const progressEvent = nextProgressMessage(
+      state.progressTimeline,
+      elapsedMs,
+      state.progressStatuses,
+    );
+    if (progressEvent.kind === "none" || !progressEvent.text) {
+      scheduleProgressUpdates(progressEvent.nextDueInMs);
+      return;
+    }
+
+    const backgroundElapsedMs =
+      progressEvent.kind === "generic" && progressEvent.text === getBackgroundAckText()
+        ? Math.max(elapsedMs, 2_001)
+        : elapsedMs;
+    if (
+      await maybeEnterBackgroundMode({
+        elapsedMs: backgroundElapsedMs,
+        visibleText: progressEvent.text,
+      })
+    ) {
+      if (progressEvent.kind === "timeout") {
+        setTerminalState("timed_out", { preserveTimeline: true });
+        return;
+      }
+      scheduleProgressUpdates(progressEvent.nextDueInMs);
+      return;
+    }
+
+    try {
+      await agentSendText({
+        agent: account.agentCredentials,
+        ...target,
+        text: progressEvent.text,
+        format: account.agentReplyFormat,
+      });
+      recordOutboundActivity({ accountId: account.accountId });
+      logProgressUpdate(progressEvent);
+    } finally {
+      if (progressEvent.kind === "timeout") {
+        setTerminalState("timed_out", { preserveTimeline: true });
+        return;
+      }
+      scheduleProgressUpdates(progressEvent.nextDueInMs);
+    }
+  };
+
+  const stopProgressUpdates = () => {
+    progressStopped = true;
+    if (progressTimer) {
+      clearTimeout(progressTimer);
+      progressTimer = null;
+    }
+  };
+
+  const scheduleProgressUpdates = (nextDueInMs = null) => {
+    if (progressStopped || account.sendThinkingMessage === false || !account.agentCredentials) {
+      return;
+    }
+    if (progressTimer) {
+      clearTimeout(progressTimer);
+    }
+    const computedDelayMs =
+      nextDueInMs ??
+      (state.progressTimeline.nextWakeAtMs == null
+        ? null
+        : Math.max(0, state.progressTimeline.nextWakeAtMs - (Date.now() - dispatchStartedAt)));
+    if (computedDelayMs == null) {
+      return;
+    }
+    progressTimer = setTimeout(async () => {
+      progressTimer = null;
+      try {
+        await sendProgressUpdate();
+      } catch (error) {
+        logger.warn(`[CB:${account.accountId}] Progress update failed: ${error.message}`);
+      }
+    }, computedDelayMs);
+  };
+
+  const setTerminalState = (nextState, { preserveTimeline = false } = {}) => {
+    if (state.terminalState !== "active") {
+      return false;
+    }
+    state.terminalState = nextState;
+    if (!preserveTimeline) {
+      setProgressTerminalState(state.progressTimeline, nextState);
+    }
+    stopProgressUpdates();
+    resolveTerminalSignal?.({
+      type: "interrupted",
+      terminalState: nextState,
+    });
+    return true;
+  };
+
+  const maybeEnterBackgroundMode = async ({ elapsedMs, visibleText = "" } = {}) => {
+    const decision = shouldUseBackgroundMode({
+      elapsedMs,
+      statuses: state.progressStatuses,
+      visibleText,
+    });
+    if (!decision.enabled || state.terminalState !== "active") {
+      return false;
+    }
+    if (!state.backgroundMode) {
+      state.backgroundMode = true;
+      state.backgroundReason = decision.reason;
+    }
+    if (state.backgroundAckSent || !account.agentCredentials) {
+      return true;
+    }
+
+    state.backgroundAckSent = true;
+    try {
+      await agentSendText({
+        agent: account.agentCredentials,
+        ...target,
+        text: getBackgroundAckText(),
+        format: account.agentReplyFormat,
+      });
+      recordOutboundActivity({ accountId: account.accountId });
+      logProgressUpdate(
+        { kind: "background", text: getBackgroundAckText() },
+        { backgroundMode: true, backgroundReason: decision.reason },
+      );
+    } catch (error) {
+      logger.warn(`[CB:${account.accountId}] Background ack send failed: ${error.message}`);
+    }
+    return true;
+  };
 
   const runDispatch = async () => {
     try {
@@ -408,9 +623,10 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
         hasText: Boolean(effectiveText),
         streamId,
       });
-      await streamContext.run(
+      const dispatchPromise = streamContext.run(
         { streamId, streamKey: peerId, agentId: route.agentId, accountId: account.accountId },
         async () => {
+          scheduleProgressUpdates();
           await core.reply.dispatchReplyWithBufferedBlockDispatcher({
             ctx: ctxPayload,
             cfg: config,
@@ -418,37 +634,87 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
             replyOptions: { disableBlockStreaming: true },
             dispatcherOptions: {
               deliver: async (payload, info = {}) => {
+                if (shouldSuppressDispatchOutput()) {
+                  state.suppressedLateFinal = true;
+                  logPerf("reply_block_suppressed", {
+                    kind: info.kind ?? "unknown",
+                    terminalState: state.terminalState,
+                    suppressedLateFinal: true,
+                  });
+                  return;
+                }
                 const normalized = normalizeReplyPayload(payload);
+                const thinkingState = parseThinkingContent(
+                  `${state.pendingThinkingText}${String(normalized.text ?? "")}`,
+                );
+                state.pendingThinkingText = thinkingState.isThinking
+                  ? `<think>${thinkingState.thinkingContent}`
+                  : "";
+                const extracted = consumeProgressStatuses(
+                  thinkingState.visibleContent,
+                  state.pendingStatusDirectiveText,
+                );
+                state.pendingStatusDirectiveText = extracted.pendingDirectiveText;
                 state.deliveryCount += 1;
                 if (!state.firstDeliveryAt) {
                   state.firstDeliveryAt = Date.now();
                   logPerf("first_reply_block_received", {
                     kind: info.kind ?? "unknown",
-                    textLength: normalized.text.length,
+                    textLength: extracted.visibleText.length,
                     mediaCount: normalized.mediaUrls.length,
                     deliveryCount: state.deliveryCount,
                   });
                 }
-                state.accumulatedText += normalized.text;
+                for (const status of extracted.statuses) {
+                  if (!state.progressStatuses.includes(status)) {
+                    state.progressStatuses.push(status);
+                  }
+                }
+                await maybeEnterBackgroundMode({
+                  elapsedMs: Date.now() - dispatchStartedAt,
+                  visibleText: extracted.visibleText,
+                });
+                state.accumulatedText += extracted.visibleText;
                 for (const mediaUrl of normalized.mediaUrls) {
                   if (!state.replyMediaUrls.includes(mediaUrl)) {
                     state.replyMediaUrls.push(mediaUrl);
                   }
                 }
+                await sendProgressUpdate();
               },
               onError: (error, info) => {
+                if (shouldSuppressDispatchOutput()) {
+                  state.suppressedLateFinal = true;
+                  return;
+                }
                 logger.error(`[CB] ${info.kind} reply block failed: ${error.message}`);
               },
             },
           });
         },
       );
+      dispatchPromise.catch(() => {});
+      const dispatchResult = await Promise.race([
+        dispatchPromise.then(() => ({ type: "completed" }), (error) => ({ type: "error", error })),
+        terminalSignal,
+      ]);
+      if (dispatchResult?.type === "interrupted") {
+        logPerf("dispatch_interrupted", {
+          terminalState: state.terminalState,
+          suppressedLateFinal: state.suppressedLateFinal,
+        });
+        return;
+      }
+      if (dispatchResult?.type === "error") {
+        throw dispatchResult.error;
+      }
 
       logPerf("dispatch_returned", {
         totalOutputChars: state.accumulatedText.length,
         replyMediaCount: state.replyMediaUrls.length,
         deliveryCount: state.deliveryCount,
       });
+      stopProgressUpdates();
 
       const finalText = resolveCallbackFinalText(state.accumulatedText, state.replyMediaUrls);
 
@@ -457,28 +723,60 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
         return;
       }
 
-      const target = isGroupChat ? { chatId } : { toUser: senderId };
+      const effectiveFinalText = state.backgroundMode
+        ? buildCallbackBackgroundFinalText({
+            finalText,
+            statuses: state.progressStatuses,
+          })
+        : finalText;
 
       // Send reply text (chunked to stay within WeCom message size limits)
-      const chunks = finalText ? splitTextByByteLimit(finalText, TEXT_CHUNK_LIMIT) : [];
+      const chunks = effectiveFinalText ? splitTextByByteLimit(effectiveFinalText, TEXT_CHUNK_LIMIT) : [];
       if (chunks.length > 0) {
+        const shouldSuppressBackgroundFinal =
+          state.backgroundMode && (state.finalPushSent || state.terminalState !== "active");
+        if (shouldSuppressBackgroundFinal) {
+          logPerf("background_final_suppressed", {
+            terminalState: state.terminalState,
+            finalPushSent: state.finalPushSent,
+            chunks: chunks.length,
+          });
+          return;
+        }
+
         logger.info(`[CB:${account.accountId}] → outbound`, {
           senderId,
           chatId,
           format: account.agentReplyFormat,
           chunks: chunks.length,
-          totalLength: finalText.length,
-          preview: finalText.slice(0, 80),
+          totalLength: effectiveFinalText.length,
+          preview: effectiveFinalText.slice(0, 80),
+          backgroundMode: state.backgroundMode,
         });
+        if (state.backgroundMode) {
+          state.finalPushSent = true;
+        }
+        let sentTextChunk = false;
         for (const chunk of chunks) {
+          if (state.terminalState !== "active") {
+            state.suppressedLateFinal = true;
+            logPerf("final_chunk_suppressed", {
+              terminalState: state.terminalState,
+              suppressedLateFinal: true,
+            });
+            break;
+          }
           await agentSendText({
             agent: account.agentCredentials,
             ...target,
             text: chunk,
             format: account.agentReplyFormat,
           });
+          sentTextChunk = true;
         }
-        recordOutboundActivity({ accountId: account.accountId });
+        if (sentTextChunk) {
+          recordOutboundActivity({ accountId: account.accountId });
+        }
       } else {
         logger.info(`[CB:${account.accountId}] → outbound text skipped`, {
           senderId,
@@ -489,6 +787,14 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
 
       // Send any LLM-generated media (MEDIA:/FILE: directives in reply)
       for (const mediaUrl of state.replyMediaUrls) {
+        if (state.terminalState !== "active") {
+          state.suppressedLateFinal = true;
+          logPerf("final_media_suppressed", {
+            terminalState: state.terminalState,
+            suppressedLateFinal: true,
+          });
+          break;
+        }
         try {
           const { buffer, filename, contentType } = await loadLocalReplyMedia(
             mediaUrl,
@@ -527,6 +833,8 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
         replyMediaCount: state.replyMediaUrls.length,
         deliveryCount: state.deliveryCount,
       });
+      setProgressTerminalState(state.progressTimeline, "failed");
+      state.terminalState = "failed";
       if (account.agentCredentials) {
         const target = isGroupChat ? { chatId } : { toUser: senderId };
         try {
@@ -540,6 +848,8 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
           logger.error(`[CB:${account.accountId}] Error fallback reply failed: ${sendErr.message}`);
         }
       }
+    } finally {
+      stopProgressUpdates();
     }
   };
 
@@ -547,10 +857,23 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
   const lockKey = `${account.accountId}:${peerId}`;
   const queuedAt = Date.now();
   logPerf("dispatch_enqueued", { lockKey });
+  activeDispatchControllers.get(lockKey)?.supersede();
+  const dispatchController = {
+    supersede: () => {
+      const changed = setTerminalState("superseded");
+      if (changed) {
+        logPerf("dispatch_superseded", {
+          terminalState: state.terminalState,
+        });
+      }
+      return changed;
+    },
+  };
   const previous = dispatchLocks.get(lockKey) ?? Promise.resolve();
   const current = previous.then(
     async () => {
       const queueWaitMs = Date.now() - queuedAt;
+      activeDispatchControllers.set(lockKey, dispatchController);
       if (queueWaitMs >= 50) {
         logPerf("dispatch_lock_acquired", { queueWaitMs });
       }
@@ -558,6 +881,7 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
     },
     async () => {
       const queueWaitMs = Date.now() - queuedAt;
+      activeDispatchControllers.set(lockKey, dispatchController);
       if (queueWaitMs >= 50) {
         logPerf("dispatch_lock_acquired", { queueWaitMs, previousFailed: true });
       }
@@ -566,6 +890,9 @@ async function processCallbackMessage({ parsedMsg, account, config, runtime }) {
   );
   dispatchLocks.set(lockKey, current);
   return await current.finally(() => {
+    if (activeDispatchControllers.get(lockKey) === dispatchController) {
+      activeDispatchControllers.delete(lockKey);
+    }
     if (dispatchLocks.get(lockKey) === current) {
       dispatchLocks.delete(lockKey);
     }
@@ -718,5 +1045,6 @@ export function createCallbackHandler({ account, config, runtime }) {
 
 export const callbackInboundTesting = {
   loadLocalReplyMedia,
+  processCallbackMessage,
   resolveCallbackFinalText,
 };
